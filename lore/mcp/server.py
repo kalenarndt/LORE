@@ -104,6 +104,21 @@ def build_server(config: LoreConfig) -> MCPServer:
                                          **_bypass(ignore_reading_position))
 
     @mcp.tool()
+    async def hybrid_search(query: str, book_id: str | None = None,
+                            limit: int = 10, world: str | None = None,
+                            ignore_reading_position: bool = False) -> dict[str, Any]:
+        """Fast, free cross-book search combining semantic vector search,
+        BM25 keyword search (RRF-fused), pre-computed entity codex
+        summaries/entries, and story beats.
+
+        Runs locally and spends no Gemini budget. `limit` is clamped to 1-50.
+        Passages, codex entries, and beats past the world's reading position
+        are left out unless `ignore_reading_position=true`.
+        """
+        return await tools.hybrid_search(config, query, book_id, limit, world=world,
+                                         **_bypass(ignore_reading_position))
+
+    @mcp.tool()
     def cypher_query(query: str) -> dict[str, Any]:
         """Run a read-only Cypher query against the graph, capped at 200 rows.
 

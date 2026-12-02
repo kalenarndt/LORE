@@ -11,6 +11,8 @@ import datetime
 import functools
 import inspect
 import math
+import re
+import threading
 
 import httpx
 
@@ -28,9 +30,9 @@ from lore.inference.providers import factory as providers
 from lore.inference.providers.base import ProviderRefusal
 from lore.mcp.guards import TIMEOUT_MS, CypherRejected, run_guarded
 from lore.mcp.shapes import (
-    BookOut, ChunkHit, Citation, CypherResult, EdgeOut, EntityCard,
-    IngestStatus, JobOut, LinkOut, NodeOut, SubgraphOut, error,
-    to_search_result,
+    BeatHit, BookOut, ChunkHit, Citation, CodexEntityHit, CodexEntryHit,
+    CypherResult, EdgeOut, EntityCard, IngestStatus, JobOut, LinkOut, NodeOut,
+    SubgraphOut, error, to_search_result,
 )
 from lore.mcp.stores import StoresMissing, open_graph, open_stores
 from lore.orchestrator.gemini_budget import (
@@ -38,6 +40,7 @@ from lore.orchestrator.gemini_budget import (
 )
 from lore.query import visible
 from lore.query.agent import QueryModels, answer_question, make_query_models
+from lore.query.keyword import KeywordIndex, RRF_K, _STOP as _KW_STOP, query_terms
 from lore.query.retrieval import search_chunks
 from lore.query.scope import Scope, UnknownWorld, resolve_scopes, world_books
 from lore.query.seed import (
@@ -919,6 +922,351 @@ async def vector_search(config: LoreConfig, query: str,
                      ).model_dump()
             for r in rows
         ]}
+
+
+_HYBRID_ENTITY_CAP = 5
+_HYBRID_ENTRIES_PER_ENTITY = 8
+_HYBRID_BEAT_CAP = 12
+_KW_CACHE_LOCK = threading.Lock()
+_KW_CACHE: dict[str, tuple[int, KeywordIndex]] = {}
+
+
+def _keyword_search_cached(conn, sqlite_path: str, query: str, limit: int,
+                           book_id: str | None, only) -> list[tuple[str, str, int]]:
+    cnt = int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0])
+    with _KW_CACHE_LOCK:
+        entry = _KW_CACHE.get(sqlite_path)
+        if entry is None or entry[0] != cnt:
+            if entry is not None:
+                entry[1].close()
+            if len(_KW_CACHE) >= 4:
+                oldest = next(iter(_KW_CACHE))
+                _KW_CACHE.pop(oldest)[1].close()
+            idx = KeywordIndex(conn)
+            _KW_CACHE[sqlite_path] = (cnt, idx)
+        else:
+            idx = entry[1]
+        return idx.search(query, limit, book_id=book_id, book_ids=only)
+
+
+def _has_table(conn, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    return row is not None
+
+
+def _chapter_visible(book_id: str, chapter_seq: int, only) -> bool:
+    if only is not None:
+        if book_id not in only:
+            return False
+        if visible.capped(only):
+            cap = only.caps.get(book_id)
+            if cap is not None and chapter_seq > cap:
+                return False
+    return True
+
+
+def _chunk_id_visible(chunk_id: str, book_filter: str | None, only) -> bool:
+    if not chunk_id or ":" not in chunk_id:
+        return book_filter is None
+    parts = chunk_id.split(":")
+    if len(parts) < 2:
+        return book_filter is None
+    bid = parts[0]
+    if book_filter is not None and bid != book_filter:
+        return False
+    try:
+        ch = int(parts[1])
+    except ValueError:
+        return _chapter_visible(bid, 0, only)
+    return _chapter_visible(bid, ch, only)
+
+
+def _search_terms(query: str) -> list[str]:
+    terms = list(query_terms(query))
+    seen = set(terms)
+    # Keep short proper nouns (e.g. "AI", "Zev") that query_terms(len>2) might skip,
+    # while still excluding stopwords.
+    for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9'-]{1,}\b", query):
+        low = tok.lower()
+        if low not in seen and low not in _KW_STOP and (len(low) > 2 or tok[0].isupper()):
+            seen.add(low)
+            terms.append(low)
+    return terms
+
+
+def _search_codex_entities(conn, query: str, terms: list[str],
+                           book_filter: str | None, only) -> tuple[list[dict], set[str]]:
+    if not _has_table(conn, "codex_summaries"):
+        return [], set()
+    q_low = query.lower()
+    rows = conn.execute(
+        "SELECT entity_id, world_id, name, kind, summary FROM codex_summaries"
+    ).fetchall()
+    scored: list[tuple[float, tuple]] = []
+    for row in rows:
+        name = (row[2] or "").strip()
+        if not name:
+            continue
+        n_low = name.lower()
+        score = 0.0
+        if re.search(r"\b" + re.escape(n_low) + r"\b", q_low):
+            score = 10.0 + len(n_low) * 0.05
+        else:
+            name_words = [w for w in re.findall(r"[a-z]+", n_low) if len(w) > 2]
+            if name_words:
+                hits = sum(1 for w in name_words if w in terms)
+                if hits and (hits == len(name_words) or (hits >= 1 and len(name_words) <= 2)):
+                    score = 3.0 * hits / len(name_words)
+        if score > 0:
+            scored.append((score, row))
+    scored.sort(key=lambda x: (-x[0], x[1][2]))
+    matched_rows = [r for _, r in scored[:_HYBRID_ENTITY_CAP]]
+    matched_ids = {r[0] for r in matched_rows}
+    has_entries = _has_table(conn, "codex_entries")
+    out: list[dict] = []
+    for entity_id, _wid, name, kind, summary in matched_rows:
+        entries_out: list[CodexEntryHit] = []
+        if has_entries:
+            erows = conn.execute(
+                "SELECT aspect, statement, quote, chunk_id FROM codex_entries "
+                "WHERE entity_id = ? ORDER BY position",
+                (entity_id,),
+            ).fetchall()
+            ranked_e: list[tuple[int, int, tuple]] = []
+            for idx, er in enumerate(erows):
+                cid = er[3] or ""
+                if cid and not _chunk_id_visible(cid, book_filter, only):
+                    continue
+                hay = f"{er[1] or ''} {er[2] or ''}".lower()
+                overlap = sum(1 for t in terms if t in hay)
+                ranked_e.append((overlap, -idx, er))
+            ranked_e.sort(key=lambda x: (-x[0], -x[1]))
+            for _, _, er in ranked_e[:_HYBRID_ENTRIES_PER_ENTITY]:
+                entries_out.append(CodexEntryHit(
+                    aspect=er[0] or "",
+                    statement=er[1] or "",
+                    quote=er[2] or "",
+                    chunk_id=er[3] or "",
+                ))
+        out.append(CodexEntityHit(
+            entity_id=entity_id,
+            name=name,
+            kind=kind or "",
+            summary=summary or "",
+            entries=entries_out,
+        ).model_dump())
+    return out, matched_ids
+
+
+def _search_beats(conn, titles: dict[str, str], terms: list[str],
+                  matched_entity_ids: set[str], matched_entity_names: set[str],
+                  book_filter: str | None, only, cap: int) -> list[dict]:
+    if not _has_table(conn, "beats"):
+        return []
+    has_be = _has_table(conn, "beat_entities")
+    # Distinguish topic terms (e.g. "reeducation", "family") from entity names ("zev")
+    # so beats matching the actual question topic outrank generic entity mentions.
+    topic_terms = [t for t in terms if t not in matched_entity_names] or terms
+    candidates: dict[str, tuple[float, tuple]] = {}
+
+    def _term_score(hay: str) -> float:
+        s = 0.0
+        for t in topic_terms:
+            if t in hay:
+                # Longer/rarer content words carry stronger signal.
+                s += 2.0 + min(len(t), 12) * 0.25
+        return s
+
+    # 1. Beats directly linked to matched entities.
+    if has_be and matched_entity_ids:
+        marks = ",".join("?" * len(matched_entity_ids))
+        rows = conn.execute(
+            f"SELECT DISTINCT b.id, b.book_id, b.chapter_seq, b.kind, b.text, b.quote "
+            f"FROM beats b JOIN beat_entities be ON b.id = be.beat_id "
+            f"WHERE be.entity_id IN ({marks})",
+            sorted(matched_entity_ids),
+        ).fetchall()
+        for row in rows:
+            bid, ch = row[1], int(row[2])
+            if book_filter is not None and bid != book_filter:
+                continue
+            if not _chapter_visible(bid, ch, only):
+                continue
+            hay = f"{row[4] or ''} {row[5] or ''}".lower()
+            score = 3.0 + _term_score(hay)
+            candidates[row[0]] = (score, row)
+
+    # 2. Keyword scan over all visible beats for non-entity or secondary terms.
+    if topic_terms:
+        like_clauses = " OR ".join(
+            "lower(text) LIKE ? OR lower(quote) LIKE ?" for _ in topic_terms[:6]
+        )
+        like_args: list[str] = []
+        for t in topic_terms[:6]:
+            pat = f"%{t}%"
+            like_args.extend([pat, pat])
+        rows = conn.execute(
+            f"SELECT id, book_id, chapter_seq, kind, text, quote FROM beats "
+            f"WHERE {like_clauses} LIMIT 400",
+            like_args,
+        ).fetchall()
+        for row in rows:
+            bid, ch = row[1], int(row[2])
+            if book_filter is not None and bid != book_filter:
+                continue
+            if not _chapter_visible(bid, ch, only):
+                continue
+            hay = f"{row[4] or ''} {row[5] or ''}".lower()
+            score = _term_score(hay)
+            if score <= 0:
+                continue
+            prev = candidates.get(row[0])
+            if prev is None or score > prev[0]:
+                candidates[row[0]] = (score, row)
+
+    if not candidates:
+        return []
+
+    top = sorted(candidates.values(), key=lambda x: (-x[0], x[1][1], int(x[1][2])))[:cap]
+    beat_ids = [r[0] for _, r in top]
+    ent_map: dict[str, list[str]] = {}
+    if has_be and beat_ids:
+        marks = ",".join("?" * len(beat_ids))
+        for b_id, ename in conn.execute(
+            f"SELECT beat_id, name FROM beat_entities WHERE beat_id IN ({marks}) ORDER BY position",
+            beat_ids,
+        ):
+            ent_map.setdefault(b_id, []).append(ename)
+
+    return [
+        BeatHit(
+            book_id=r[1],
+            book_title=titles.get(r[1], r[1]),
+            chapter_seq=int(r[2]),
+            kind=r[3] or "",
+            text=r[4] or "",
+            quote=r[5] or "",
+            entities=ent_map.get(r[0], []),
+        ).model_dump()
+        for _, r in top
+    ]
+
+
+@_guarded
+async def hybrid_search(config: LoreConfig, query: str,
+                        book_id: str | None = None, limit: int = 10,
+                        embed=None, world: int | str | None = None,
+                        spoilers: bool = False) -> dict:
+    """Fast, zero-LLM hybrid search combining LanceDB dense vectors, SQLite
+    BM25 keywords (RRF-fused), pre-computed entity codex summaries/entries,
+    and cross-book story beats. Never opens Kuzu and spends no AI budget.
+    """
+    limit = max(VECTOR_LIMIT_MIN, min(int(limit), VECTOR_LIMIT_MAX))
+    with open_stores(config, kuzu=False) as stores:
+        titles = {b["id"]: b["title"] for b in list_books(stores.conn)}
+        try:
+            only = world_books(stores.conn, world, spoilers=spoilers)
+        except UnknownWorld as exc:
+            return _world_error(exc)
+    if book_id is not None and (book_id not in titles
+                                or (only is not None and book_id not in only)):
+        return error("not_found", f"no book with id {book_id!r}" + _in_world(world))
+
+    embedder = None
+    if embed is None:
+        from lore.query.agent import make_query_embedder
+        embedder = make_query_embedder(config)
+        embed = embedder.embed
+    try:
+        vector = await embed_question(query, embed)
+    except httpx.HTTPError as exc:
+        return _ollama_unavailable(config, exc)
+    finally:
+        if embedder is not None:
+            await embedder.aclose()
+
+    with open_stores(config, kuzu=False) as stores:
+        pool = max(limit * 3, 20)
+        if book_id is None:
+            vec_rows = search_chunks(stores.lance, vector, pool, book_ids=only)
+        else:
+            vec_rows = search_chunks(stores.lance, vector, pool, book_id=book_id,
+                                     book_ids=only if visible.capped(only) else None)
+            if not vec_rows and not stores.lance.book_has_chunks(book_id):
+                return error(
+                    "not_found",
+                    f"{titles[book_id]!r} has no embedded passages yet --"
+                    " passages are embedded by `lore graph load`",
+                )
+
+        # BM25 keyword search + Reciprocal Rank Fusion with dense vector hits.
+        kw_hits = _keyword_search_cached(
+            stores.conn, str(config.sqlite_path), query, pool,
+            book_id=book_id, only=only,
+        )
+
+        rrf_scores: dict[str, float] = {}
+        chunk_meta: dict[str, dict] = {}
+        for rank, r in enumerate(vec_rows, 1):
+            cid = str(r["chunk_id"])
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            chunk_meta[cid] = {
+                "chunk_id": cid,
+                "book_id": str(r["book_id"]),
+                "chapter_seq": int(r["chapter_seq"]),
+                "text": r["text"],
+                "distance": _finite_or_none(r.get("_distance")),
+            }
+        missing_cids: list[str] = []
+        for rank, (cid, bid, ch) in enumerate(kw_hits, 1):
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            if cid not in chunk_meta:
+                missing_cids.append(cid)
+                chunk_meta[cid] = {
+                    "chunk_id": cid,
+                    "book_id": bid,
+                    "chapter_seq": ch,
+                    "text": "",
+                    "distance": None,
+                }
+        if missing_cids:
+            marks = ",".join("?" * len(missing_cids))
+            for cid, text in stores.conn.execute(
+                f"SELECT id, text FROM chunks WHERE id IN ({marks})", missing_cids
+            ):
+                if cid in chunk_meta:
+                    chunk_meta[cid]["text"] = text
+
+        top_cids = sorted(rrf_scores, key=lambda c: (-rrf_scores[c], c))[:limit]
+        chunks_out = [
+            ChunkHit(
+                chunk_id=chunk_meta[c]["chunk_id"],
+                book_id=chunk_meta[c]["book_id"],
+                book_title=titles.get(chunk_meta[c]["book_id"], chunk_meta[c]["book_id"]),
+                chapter_seq=chunk_meta[c]["chapter_seq"],
+                text=chunk_meta[c]["text"],
+                distance=chunk_meta[c]["distance"],
+            ).model_dump()
+            for c in top_cids
+            if chunk_meta[c]["text"]
+        ]
+
+        terms = _search_terms(query)
+        entities_out, matched_eids = _search_codex_entities(
+            stores.conn, query, terms, book_id, only
+        )
+        matched_names = {e["name"].lower() for e in entities_out}
+        beats_out = _search_beats(
+            stores.conn, titles, terms, matched_eids, matched_names, book_id, only,
+            cap=min(limit, _HYBRID_BEAT_CAP),
+        )
+        return {
+            "chunks": chunks_out,
+            "entities": entities_out,
+            "beats": beats_out,
+        }
 
 
 def _plain(value):

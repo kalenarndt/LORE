@@ -14,7 +14,7 @@ from lore.mcp.server import build_server
 from tests.mcp_fixtures import build_store_triple
 
 EXPECTED = {
-    "lore_search", "vector_search", "cypher_query",
+    "lore_search", "hybrid_search", "vector_search", "cypher_query",
     "entity", "subgraph", "library", "ingest_status",
 }
 

@@ -284,6 +284,31 @@ class IngestStatus(BaseModel):
     dead_letters: list[JobOut]
 
 
+class CodexEntryHit(BaseModel):
+    aspect: str
+    statement: str
+    quote: str = ""
+    chunk_id: str = ""
+
+
+class CodexEntityHit(BaseModel):
+    entity_id: str
+    name: str
+    kind: str
+    summary: str
+    entries: list[CodexEntryHit] = []
+
+
+class BeatHit(BaseModel):
+    book_id: str
+    book_title: str
+    chapter_seq: int
+    kind: str
+    text: str
+    quote: str = ""
+    entities: list[str] = []
+
+
 def to_search_result(answer: Answer, titles: dict[str, str]) -> SearchResult:
     # An unknown book falls back to its id: a readable-ish label beats a
     # KeyError or an empty string in the UI.

@@ -74,8 +74,8 @@ from lore.tenancy import InvalidUserId, config_for, validate_user_id
 
 log = logging.getLogger("lore.mcp.hosted")
 
-HOSTED_TOOLS = ("lore_search", "vector_search", "entity", "subgraph", "library",
-                "ingest_status")
+HOSTED_TOOLS = ("lore_search", "hybrid_search", "vector_search", "entity",
+                "subgraph", "library", "ingest_status")
 MCP_PATH = "/mcp"
 SCOPE = "lore"
 MAX_QUERY_CHARS = 2000
@@ -88,10 +88,12 @@ REGISTER_PER_HOUR = 20      # OAuth client registrations per address (lore.mcp.o
 
 INSTRUCTIONS = (
     "LORE reads the signed-in reader's own library of e-books as a knowledge"
-    " graph. Use lore_search for questions (it answers with quoted citations and"
-    " spends the reader's own AI provider allowance); library, entity, subgraph"
-    " and vector_search are free lookups. The reader's reading position applies"
-    " unless they ask to see everything (ignore_reading_position)."
+    " graph. Use hybrid_search for fast, free cross-book lookups (dense vectors,"
+    " BM25 keywords, entity codex cards, and story beats); use lore_search for"
+    " deep synthesized answers (spends the reader's own AI provider allowance);"
+    " library, entity, subgraph and vector_search are free lookups. The reader's"
+    " reading position applies unless they ask to see everything"
+    " (ignore_reading_position)."
 )
 
 
@@ -358,6 +360,12 @@ class HostedMcp:
         return await tools.vector_search(cfg, query, book_id, limit, world=world,
                                          **_bypass(spoilers))
 
+    async def _hybrid_search(self, cfg, principal, *, query, book_id, limit, world,
+                             spoilers) -> dict:
+        limit = max(1, min(int(limit), VECTOR_LIMIT_MAX))
+        return await tools.hybrid_search(cfg, query, book_id, limit, world=world,
+                                         **_bypass(spoilers))
+
     @staticmethod
     async def _sync(fn, cfg, *args, **kwargs) -> dict:
         return await anyio.to_thread.run_sync(functools.partial(fn, cfg, *args, **kwargs))
@@ -420,6 +428,23 @@ class HostedMcp:
             everything.
             """
             return await self._call("vector_search", self._vector_search, query=query,
+                                    book_id=book_id, limit=limit, world=world,
+                                    spoilers=ignore_reading_position)
+
+        @srv.tool()
+        async def hybrid_search(query: str, book_id: str | None = None, limit: int = 10,
+                                world: str | None = None,
+                                ignore_reading_position: bool = False) -> dict[str, Any]:
+            """Fast, free cross-book search combining semantic vector search,
+            BM25 keyword search (RRF-fused), pre-computed entity codex
+            summaries/entries, and chronological story beats. Spends no AI
+            provider allowance. `limit` is clamped to 1-20.
+
+            Passages, codex entries, and beats past the world's reading
+            position are left out; pass `ignore_reading_position=true` only
+            when the reader asked to see everything.
+            """
+            return await self._call("hybrid_search", self._hybrid_search, query=query,
                                     book_id=book_id, limit=limit, world=world,
                                     spoilers=ignore_reading_position)
 
