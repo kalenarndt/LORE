@@ -1865,7 +1865,9 @@ def create_app(config: LoreConfig, *, host: str = "127.0.0.1", port: int = 8766,
         # The public address (LORE_BASE_URL) is the one more host and origin
         # this server answers; anything else is still refused.
         public = urlparse(auth_ctx.settings.origin)
-        hosts, origins = hosts | {public.netloc}, origins | {auth_ctx.settings.origin}
+        extra_hosts = {h for h in allowed_hosts_from_env() if h != "*"}
+        hosts = hosts | {public.netloc} | extra_hosts
+        origins = origins | {auth_ctx.settings.origin}
         inner = SessionRefresh(api, auth_ctx.settings)
         # The hosted MCP endpoint: bearer tokens only, never the session
         # cookie. Inside the origin guard, so a page on another origin is
